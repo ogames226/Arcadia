@@ -1,0 +1,6 @@
+{
+  "name": "Arcadia",
+  "description": "Offline mini-game arcade box with 12 games, daily challenges, achievements, and themes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
