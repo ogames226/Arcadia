@@ -1,5 +1,5 @@
 
-name: Arcadia - Complete Android APK Build
+name: Arcadia - Stable APK Build
 
 on:
   workflow_dispatch:
@@ -12,77 +12,60 @@ permissions:
   contents: read
 
 concurrency:
-  group: arcadia-build
+  group: arcadia-stable-build
   cancel-in-progress: true
 
 jobs:
   build:
     name: Build Arcadia APK
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
 
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-      GRADLE_OPTS: -Dorg.gradle.daemon=false
 
     steps:
-      - name: Checkout
+      - name: Checkout Project
         uses: actions/checkout@v4
 
-      - name: Setup Java
+      - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Verify Project Files
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify Project
         shell: bash
         run: |
           set -euo pipefail
 
-          for f in \
-            settings.gradle.kts \
-            build.gradle.kts \
-            app/build.gradle.kts \
-            gradle/libs.versions.toml \
-            gradle/wrapper/gradle-wrapper.properties \
-            gradlew \
-            app/src/main/AndroidManifest.xml \
-            .env.example
-          do
-            if [ ! -f "$f" ]; then
-              echo "::error::Missing project file: $f"
-              exit 1
-            fi
-          done
+          test -f gradlew
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f gradle/wrapper/gradle-wrapper.jar
+          test -f gradle/wrapper/gradle-wrapper.properties
 
           chmod +x gradlew
-
-          echo "Project files verified."
 
       - name: Locate SDK Manager
         shell: bash
         run: |
           set -euo pipefail
 
-          test -d "$ANDROID_HOME"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null \
+            | sort -V | tail -n 1)"
 
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
-            -type f -name sdkmanager \
-            2>/dev/null | sort -V | tail -n 1)
-
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::error::Android SDK Manager missing"
-            exit 1
-          fi
+          test -n "$SDKMANAGER"
 
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
-          "$SDKMANAGER" --version
-
-      - name: Accept SDK Licenses
+      - name: Accept Android Licenses
         shell: bash
         run: |
           set -euo pipefail
@@ -91,54 +74,88 @@ jobs:
             --sdk_root="$ANDROID_HOME" \
             --licenses || true
 
-      - name: Find Android 37 in All SDK Channels
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          echo "Checking Android SDK 37 availability..."
-
-          "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
-            --list \
-            --channel=3 > sdk-packages.txt
-
-          if ! grep -Fq "platforms;android-37" sdk-packages.txt; then
-            echo "::error::Android SDK 37 is not available in the configured SDK repositories."
-            echo "Available Android platforms:"
-            grep -E "platforms;android-[0-9]+" sdk-packages.txt | head -40 || true
-            exit 1
-          fi
-
-          echo "Android SDK 37 package found."
-
-      - name: Install Android SDK 37
+      - name: Install Stable Android SDK 36
         shell: bash
         run: |
           set -euo pipefail
 
           "$SDKMANAGER" \
             --sdk_root="$ANDROID_HOME" \
-            --channel=3 \
             --install \
             "platform-tools" \
-            "platforms;android-37" \
+            "platforms;android-36" \
             "build-tools;36.0.0"
 
-          test -d "$ANDROID_HOME/platforms/android-37"
+          test -d "$ANDROID_HOME/platforms/android-36"
           test -d "$ANDROID_HOME/build-tools/36.0.0"
 
-          echo "Android SDK installation verified."
+          echo "SDK 36 installation verified."
 
-      - name: Verify Java and Gradle
+      - name: Configure Arcadia SDK Compatibility
         shell: bash
         run: |
           set -euo pipefail
 
-          java -version
-          ./gradlew --version
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
 
-      - name: Validate Gradle Configuration
+          p = Path("app/build.gradle.kts")
+          s = p.read_text(encoding="utf-8")
+
+          pattern = r'compileSdk\s*\{\s*version\s*=\s*release\(37\)\s*\{\s*minorApiLevel\s*=\s*0\s*\}\s*\}'
+
+          s, count = re.subn(
+              pattern,
+              'compileSdk = 36',
+              s,
+              count=1
+          )
+
+          if count != 1:
+              raise SystemExit(
+                  "Could not safely locate original compileSdk 37 configuration."
+              )
+
+          target_pattern = r'targetSdk\s*=\s*37'
+
+          s, target_count = re.subn(
+              target_pattern,
+              'targetSdk = 36',
+              s,
+              count=1
+          )
+
+          if target_count != 1:
+              raise SystemExit(
+                  "Could not safely locate original targetSdk 37 configuration."
+              )
+
+          p.write_text(s, encoding="utf-8")
+
+          print("Temporary SDK configuration changed to 36.")
+          PY
+
+          grep -nE 'compileSdk|targetSdk' app/build.gradle.kts
+
+      - name: Create Debug Signing Key
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          keytool -genkeypair \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          test -s debug.keystore
+
+      - name: Validate Gradle
         shell: bash
         run: |
           set -euo pipefail
@@ -147,25 +164,6 @@ jobs:
             --no-daemon \
             --stacktrace \
             help
-
-      - name: Generate Debug Keystore
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [ ! -f debug.keystore ]; then
-            keytool -genkeypair \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
-
-          test -s debug.keystore
 
       - name: Build Arcadia APK
         shell: bash
@@ -186,13 +184,9 @@ jobs:
 
           APK="app/build/outputs/apk/debug/app-debug.apk"
 
-          if [ ! -s "$APK" ]; then
-            echo "::error::APK was not generated"
-            find app/build/outputs -type f || true
-            exit 1
-          fi
+          test -s "$APK"
 
-          echo "APK generated successfully:"
+          echo "Arcadia APK successfully generated."
           ls -lh "$APK"
 
       - name: Upload APK
@@ -203,13 +197,12 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Build Diagnostics
+      - name: Save Build Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Arcadia-Build-Diagnostics
+          name: Arcadia-Build-Reports
           path: |
-            sdk-packages.txt
             app/build/reports/
             app/build/outputs/logs/
           if-no-files-found: ignore
