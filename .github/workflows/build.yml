@@ -1,5 +1,5 @@
 
-name: Arcadia APK - Fixed Build
+name: Arcadia - Complete Android APK Build
 
 on:
   workflow_dispatch:
@@ -12,108 +12,149 @@ permissions:
   contents: read
 
 concurrency:
-  group: arcadia-android-build
+  group: arcadia-build
   cancel-in-progress: true
 
 jobs:
   build:
     name: Build Arcadia APK
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
 
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      GRADLE_OPTS: -Dorg.gradle.daemon=false
 
     steps:
-      - name: Checkout Source
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
-      - name: Locate Android SDK Manager
+      - name: Verify Project Files
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          if [ ! -d "$ANDROID_HOME" ]; then
-            echo "Android SDK directory not found: $ANDROID_HOME"
-            exit 1
-          fi
+          for f in \
+            settings.gradle.kts \
+            build.gradle.kts \
+            app/build.gradle.kts \
+            gradle/libs.versions.toml \
+            gradle/wrapper/gradle-wrapper.properties \
+            gradlew \
+            app/src/main/AndroidManifest.xml \
+            .env.example
+          do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing project file: $f"
+              exit 1
+            fi
+          done
+
+          chmod +x gradlew
+
+          echo "Project files verified."
+
+      - name: Locate SDK Manager
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -d "$ANDROID_HOME"
 
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
-            -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)
+            -type f -name sdkmanager \
+            2>/dev/null | sort -V | tail -n 1)
 
           if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager was not found"
+            echo "::error::Android SDK Manager missing"
             exit 1
           fi
 
-          SDK_BIN="$(dirname "$SDKMANAGER")"
-          echo "$SDK_BIN" >> "$GITHUB_PATH"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
-          echo "SDK Manager: $SDKMANAGER"
           "$SDKMANAGER" --version
 
-      - name: Accept Android SDK Licenses
+      - name: Accept SDK Licenses
         shell: bash
         run: |
-          set -e
-          yes | sdkmanager \
+          set -euo pipefail
+
+          yes | "$SDKMANAGER" \
             --sdk_root="$ANDROID_HOME" \
             --licenses || true
 
-      - name: Install Required Android Packages
+      - name: Find Android 37 in All SDK Channels
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          sdkmanager \
+          echo "Checking Android SDK 37 availability..."
+
+          "$SDKMANAGER" \
             --sdk_root="$ANDROID_HOME" \
+            --list \
+            --channel=3 > sdk-packages.txt
+
+          if ! grep -Fq "platforms;android-37" sdk-packages.txt; then
+            echo "::error::Android SDK 37 is not available in the configured SDK repositories."
+            echo "Available Android platforms:"
+            grep -E "platforms;android-[0-9]+" sdk-packages.txt | head -40 || true
+            exit 1
+          fi
+
+          echo "Android SDK 37 package found."
+
+      - name: Install Android SDK 37
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            --channel=3 \
             --install \
             "platform-tools" \
             "platforms;android-37" \
             "build-tools;36.0.0"
 
-      - name: Verify Android SDK
-        shell: bash
-        run: |
-          set -e
-
           test -d "$ANDROID_HOME/platforms/android-37"
           test -d "$ANDROID_HOME/build-tools/36.0.0"
 
-          echo "Android SDK is ready"
-          java -version
+          echo "Android SDK installation verified."
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Check Gradle Wrapper
+      - name: Verify Java and Gradle
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          test -f gradlew
-          test -f gradle/wrapper/gradle-wrapper.jar
-          test -f gradle/wrapper/gradle-wrapper.properties
-
-          chmod +x gradlew
+          java -version
           ./gradlew --version
+
+      - name: Validate Gradle Configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            help
 
       - name: Generate Debug Keystore
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair \
-              -v \
               -keystore debug.keystore \
               -storepass android \
               -alias androiddebugkey \
@@ -124,37 +165,52 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Build Arcadia Debug APK
+          test -s debug.keystore
+
+      - name: Build Arcadia APK
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
 
           ./gradlew \
             --no-daemon \
             --stacktrace \
+            --max-workers=2 \
             --build-cache \
-            clean \
             :app:assembleDebug
 
-      - name: Verify APK Output
+      - name: Verify APK
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           APK="app/build/outputs/apk/debug/app-debug.apk"
 
           if [ ! -s "$APK" ]; then
-            echo "APK was not generated!"
+            echo "::error::APK was not generated"
             find app/build/outputs -type f || true
             exit 1
           fi
 
+          echo "APK generated successfully:"
           ls -lh "$APK"
 
-      - name: Upload Arcadia APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Arcadia-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload Build Diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Arcadia-Build-Diagnostics
+          path: |
+            sdk-packages.txt
+            app/build/reports/
+            app/build/outputs/logs/
+          if-no-files-found: ignore
+          retention-days: 7
